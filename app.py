@@ -9,15 +9,16 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
-    QLabel, QLineEdit, QListView, QListWidget, QMainWindow, QMessageBox, QPushButton,
-    QVBoxLayout, QWidget,
+    QApplication, QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
+    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget, QMainWindow,
+    QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
 
+from batch import lookup_batch, read_word_csv
 from lookup import Result, lookup
 
 STYLE = """
-QMainWindow, QWidget#root { background: #171b22; color: #e7edf5; }
+QMainWindow, QDialog, QWidget#root { background: #171b22; color: #e7edf5; }
 QWidget#searchCard, QGroupBox#reviewCard, QGroupBox#exportCard {
     background: #222832; border: 1px solid #394250; border-radius: 12px;
 }
@@ -29,7 +30,9 @@ QGroupBox#reviewCard::title, QGroupBox#exportCard::title {
     subcontrol-origin: margin; left: 18px; padding: 0 6px;
     color: #e7edf5; background: #222832;
 }
-QLabel { color: #dce4ee; }
+QLabel, QCheckBox { color: #dce4ee; }
+QCheckBox::indicator { width: 16px; height: 16px; border: 1px solid #728198; border-radius: 3px; background: #2b3441; }
+QCheckBox::indicator:checked { background: #3f79b8; border-color: #75a9ed; }
 QLabel#title { color: #f4f7fb; font-size: 24px; font-weight: 700; }
 QLabel#subtitle, QLabel#hint, QLabel#status { color: #a8b5c5; }
 QLabel#fieldCaption, QLabel#sectionCaption {
@@ -71,6 +74,52 @@ EXPORT_FIELDS_BY_TYPE = {kind: ["english", "polish", "type", *fields] for kind, 
 
 class Signals(QObject):
     finished = Signal(object, object)
+    batch_finished = Signal(object, object)
+    batch_progress = Signal(int, int, str)
+
+
+class MeaningDialog(QDialog):
+    """Select one meaning or combine several for a single word."""
+
+    def __init__(self, word: str, candidates: list[Result], position: int, total: int, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Review meanings · {word}")
+        self.resize(720, 410)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(14)
+        title = QLabel(f"{word}  ·  {position} of {total}")
+        title.setObjectName("title")
+        layout.addWidget(title)
+        instruction = QLabel("Select one meaning, or select several to merge them with commas. Forms use the first selected entry.")
+        instruction.setWordWrap(True)
+        layout.addWidget(instruction)
+        self.choices = QListWidget()
+        self.choices.setSelectionMode(QAbstractItemView.SelectionMode.MultiSelection)
+        self.choices.setWordWrap(True)
+        for candidate in candidates:
+            self.choices.addItem(candidate.meaning)
+            self.choices.item(self.choices.count() - 1).setToolTip(candidate.meaning)
+        self.choices.item(0).setSelected(True)
+        layout.addWidget(self.choices, 1)
+        buttons = QHBoxLayout()
+        self.later = QPushButton("Review later")
+        self.later.clicked.connect(self.reject)
+        self.add = QPushButton("Add selected")
+        self.add.setObjectName("primaryButton")
+        self.add.clicked.connect(self.accept_selected)
+        buttons.addStretch()
+        buttons.addWidget(self.later)
+        buttons.addWidget(self.add)
+        layout.addLayout(buttons)
+        self.selected_indices: list[int] = []
+
+    def accept_selected(self):
+        self.selected_indices = [index for index in range(self.choices.count()) if self.choices.item(index).isSelected()]
+        if not self.selected_indices:
+            QMessageBox.information(self, "Choose a meaning", "Select at least one meaning to add this word.")
+            return
+        self.accept()
 
 
 class MainWindow(QMainWindow):
@@ -82,9 +131,14 @@ class MainWindow(QMainWindow):
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.signals = Signals()
         self.signals.finished.connect(self.lookup_finished)
+        self.signals.batch_finished.connect(self.batch_lookup_finished)
+        self.signals.batch_progress.connect(self.batch_lookup_progress)
         self.results: list[Result] = []
         self.queue: list[tuple[str, dict[str, str]]] = []
         self.current: Result | None = None
+        self.pending_review: list[tuple[str, list[Result]]] = []
+        self.batch_busy = False
+        self.review_import = False
 
         root = QWidget()
         root.setObjectName("root")
@@ -129,9 +183,16 @@ class MainWindow(QMainWindow):
         self.search = QPushButton("Look up")
         self.search.setObjectName("primaryButton")
         self.search.clicked.connect(self.start_lookup)
+        self.import_button = QPushButton("Import CSV…")
+        self.import_button.clicked.connect(self.import_csv)
         query.addWidget(self.word, 1)
         query.addWidget(self.search)
+        query.addWidget(self.import_button)
         search_layout.addLayout(query)
+        self.review_checkbox = QCheckBox("Review definitions during CSV import")
+        self.review_checkbox.setToolTip("Off: use the first Wiktionary definition for each word. On: choose or merge definitions yourself.")
+        self.review_checkbox.toggled.connect(lambda checked: self.review_checkbox.setText(("✓ " if checked else "") + "Review definitions during CSV import"))
+        search_layout.addWidget(self.review_checkbox)
         layout.addWidget(search_card)
 
         self.status = QLabel("Enter a word to inspect its Kaikki entry and check Morfeusz 2.")
@@ -178,13 +239,25 @@ class MainWindow(QMainWindow):
         self.add_button = QPushButton("Add to list")
         self.add_button.setObjectName("primaryButton")
         self.add_button.clicked.connect(self.add_to_queue)
+        self.remove_button = QPushButton("Remove selected")
+        self.remove_button.setEnabled(False)
+        self.remove_button.clicked.connect(self.remove_selected)
         self.export_button = QPushButton("Export CSV…")
         self.export_button.clicked.connect(self.export_csv)
+        self.review_button = QPushButton("Review meanings (0)")
+        self.review_button.setEnabled(False)
+        self.review_button.clicked.connect(self.review_ambiguities)
         buttons.addWidget(self.add_button)
+        buttons.addWidget(self.remove_button)
+        buttons.addWidget(self.review_button)
         buttons.addWidget(self.export_button)
         buttons.addStretch()
         export_layout.addLayout(buttons)
         self.list_widget = QListWidget()
+        self.list_widget.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.list_widget.itemSelectionChanged.connect(
+            lambda: self.remove_button.setEnabled(bool(self.list_widget.selectedItems()))
+        )
         self.list_widget.setMinimumHeight(85)
         export_layout.addWidget(self.list_widget)
         layout.addWidget(export_group, 1)
@@ -197,6 +270,80 @@ class MainWindow(QMainWindow):
             visible = key in (VERB_FIELDS if verb else NOUN_FIELDS)
             editor.setVisible(visible)
             self.field_labels[key].setVisible(visible)
+
+    def import_csv(self):
+        if self.batch_busy:
+            return
+        filename, _ = QFileDialog.getOpenFileName(self, "Import Polish words", str(Path.home()), "CSV files (*.csv);;All files (*)")
+        if not filename:
+            return
+        try:
+            words = read_word_csv(filename)
+        except (OSError, UnicodeError, ValueError) as exc:
+            QMessageBox.warning(self, "Could not import CSV", str(exc))
+            return
+        kind = self.pos.currentText().lower()
+        self.review_import = self.review_checkbox.isChecked()
+        self.batch_busy = True
+        self.search.setEnabled(False)
+        self.import_button.setEnabled(False)
+        self.pos.setEnabled(False)
+        self.review_checkbox.setEnabled(False)
+        self.status.setText(f"Looking up 0 of {len(words)} {kind}s…")
+        future = self.pool.submit(lookup_batch, words, kind, self.signals.batch_progress.emit)
+        future.add_done_callback(lambda f: self.signals.batch_finished.emit(f.result() if not f.exception() else None, f.exception()))
+
+    def batch_lookup_progress(self, done: int, total: int, word: str):
+        self.status.setText(f"Looking up {done} of {total}: {word}")
+
+    def batch_lookup_finished(self, outcomes, error):
+        self.batch_busy = False
+        self.search.setEnabled(True)
+        self.import_button.setEnabled(True)
+        self.pos.setEnabled(True)
+        self.review_checkbox.setEnabled(True)
+        if error:
+            self.status.setText(f"CSV lookup failed: {error}")
+            return
+        added = 0
+        failures = []
+        for word, candidates, problem in outcomes:
+            if not candidates:
+                failures.append(f"{word}: {problem}")
+            elif self.review_import:
+                self.pending_review.append((word, candidates))
+            else:
+                self.queue_result(candidates[0])
+                added += 1
+        self.update_review_button()
+        mode = "First dictionary definition used" if not self.review_import else "Manual definition review"
+        self.status.setText(f"{mode} · added {added} · {len(self.pending_review)} to review · {len(failures)} not found")
+        if failures:
+            QMessageBox.information(self, "Words needing attention", "No card was added for:\n\n" + "\n".join(failures[:30]))
+        if self.pending_review:
+            self.review_ambiguities()
+
+    def update_review_button(self):
+        count = len(self.pending_review)
+        self.review_button.setText(f"Review meanings ({count})")
+        self.review_button.setEnabled(count > 0)
+
+    def review_ambiguities(self):
+        total = len(self.pending_review)
+        completed = 0
+        while self.pending_review:
+            word, candidates = self.pending_review[0]
+            dialog = MeaningDialog(word, candidates, completed + 1, total, self)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                break
+            chosen = [candidates[index] for index in dialog.selected_indices]
+            merged = ", ".join(candidate.meaning for candidate in chosen)
+            self.queue_result(chosen[0], english=merged)
+            self.pending_review.pop(0)
+            completed += 1
+            self.update_review_button()
+        if completed:
+            self.status.setText(f"Added {completed} reviewed word(s) · {len(self.pending_review)} still need review")
 
     def start_lookup(self):
         word = self.word.text().strip()
@@ -235,6 +382,18 @@ class MainWindow(QMainWindow):
         self.status.setText(f"Kaikki entry loaded · {self.current.note}")
         self.status.setToolTip(self.current.source_url)
 
+    def queue_result(self, result: Result, english: str | None = None):
+        kind = result.pos
+        values = {"infinitive": result.word, "aspect": result.aspect,
+                  "aspect_partner": result.partner, "gender": result.gender,
+                  "nominative_singular": result.word, **result.forms}
+        row = {key: values.get(key, "") for key in FIELDS_BY_TYPE[kind]}
+        headword = row["infinitive"] if kind == "verb" else row["nominative_singular"]
+        row.update({"english": result.meaning if english is None else english,
+                    "polish": headword, "type": kind})
+        self.queue.append((kind, row))
+        self.list_widget.addItem(f"{headword}  ·  {kind}  ·  {row['english'][:55]}")
+
     def add_to_queue(self):
         if not self.current:
             return
@@ -246,6 +405,15 @@ class MainWindow(QMainWindow):
         row["type"] = kind
         self.queue.append((kind, row))
         self.list_widget.addItem(f"{headword}  ·  {kind}")
+
+    def remove_selected(self):
+        indices = sorted((self.list_widget.row(item) for item in self.list_widget.selectedItems()), reverse=True)
+        for index in indices:
+            self.list_widget.takeItem(index)
+            self.queue.pop(index)
+        if indices:
+            self.status.setText(f"Removed {len(indices)} entr{'y' if len(indices) == 1 else 'ies'} · {len(self.queue)} in export list")
+        self.remove_button.setEnabled(False)
 
     def export_csv(self):
         if not self.queue:

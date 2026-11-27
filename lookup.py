@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
@@ -92,8 +92,7 @@ def lookup(word: str, pos: str) -> list[Result]:
             continue
         forms = entry.get("forms", [])
         senses = entry.get("senses", [])
-        meaning = next((g for sense in senses for g in sense.get("glosses", []) if g), "")
-        result = Result(word=word, pos=pos, meaning=meaning, source_url=url)
+        result = Result(word=word, pos=pos, source_url=url)
         if pos == "verb":
             aspect_tags = {tag for sense in senses for tag in sense.get("tags", [])}
             for template in entry.get("head_templates", []):
@@ -125,5 +124,7 @@ def lookup(word: str, pos: str) -> list[Result]:
         for key, value in generated.items():
             if value:
                 result.forms[key] = value
-        results.append(result)
+        meanings = [sense.get("glosses", [])[-1] for sense in senses if sense.get("glosses")]
+        for meaning in dict.fromkeys(meanings):
+            results.append(replace(result, meaning=meaning))
     return results
