@@ -1,0 +1,125 @@
+"""Small, inspectable adapters for Kaikki and optional Morfeusz 2."""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+CACHE = Path.home() / ".cache" / "anki-vocab-builder"
+BASE = "https://kaikki.org/dictionary/Polish/meaning"
+
+
+@dataclass
+class Result:
+    word: str
+    pos: str
+    meaning: str = ""
+    aspect: str = ""
+    partner: str = ""
+    gender: str = ""
+    forms: dict[str, str] = field(default_factory=dict)
+    source_url: str = ""
+    note: str = ""
+
+
+def kaikki_url(word: str) -> str:
+    # Kaikki's per-word downloads follow the same prefix hierarchy as its pages.
+    slug = quote(word, safe="")
+    return f"{BASE}/{quote(word[:1], safe='')}/{quote(word[:2], safe='')}/{slug}.jsonl"
+
+
+def fetch_entries(word: str) -> tuple[list[dict], str]:
+    url = kaikki_url(word)
+    CACHE.mkdir(parents=True, exist_ok=True)
+    cache_file = CACHE / (quote(word, safe="") + ".jsonl")
+    if cache_file.exists():
+        data = cache_file.read_text(encoding="utf-8")
+    else:
+        request = Request(url, headers={"User-Agent": "AnkiVocabBuilder/0.1 (personal vocabulary lookup; Python urllib)", "Accept": "application/json"})
+        try:
+            with urlopen(request, timeout=15) as response:
+                data = response.read().decode("utf-8")
+        except HTTPError as exc:
+            if exc.code == 404:
+                return [], url
+            raise RuntimeError(f"Kaikki returned HTTP {exc.code}") from exc
+        except URLError as exc:
+            raise RuntimeError(f"Could not reach Kaikki: {exc.reason}") from exc
+        cache_file.write_text(data, encoding="utf-8")
+    return [json.loads(line) for line in data.splitlines() if line.strip()], url
+
+
+def _select(forms: list[dict], required: set[str], forbidden: set[str] = frozenset()) -> str:
+    for item in forms:
+        tags = set(item.get("tags", []))
+        form = item.get("form", "")
+        if required <= tags and not (tags & forbidden) and form and " " not in form and not form.startswith("-"):
+            return form
+    return ""
+
+
+def _morfeusz_forms(word: str, pos: str) -> tuple[dict[str, str], str]:
+    try:
+        import morfeusz2
+    except ImportError:
+        return {}, "Morfeusz 2 is not installed; showing Kaikki forms."
+    try:
+        generated = morfeusz2.Morfeusz().generate(word)
+        def get(prefix: str) -> str:
+            return next((form for form, lemma, tag, *_ in generated if lemma == word and tag.startswith(prefix)), "")
+        if pos == "verb":
+            found = {"I": get("fin:sg:pri:"), "they": get("fin:pl:ter:"),
+                     "past_m": get("praet:sg:m"), "imperative": get("impt:sg:sec:")}
+        else:
+            found = {"genitive_sg": get("subst:sg:gen:"), "nominative_pl": get("subst:pl:nom:")}
+        return found, "Morfeusz 2: generated forms available." if any(found.values()) else "Morfeusz 2: no matching forms found."
+    except Exception as exc:
+        return {}, f"Morfeusz 2 unavailable: {exc}"
+
+
+def lookup(word: str, pos: str) -> list[Result]:
+    entries, url = fetch_entries(word)
+    results = []
+    for entry in entries:
+        if entry.get("lang_code") != "pl" or entry.get("pos") != pos or entry.get("word", "").casefold() != word.casefold():
+            continue
+        forms = entry.get("forms", [])
+        senses = entry.get("senses", [])
+        meaning = next((g for sense in senses for g in sense.get("glosses", []) if g), "")
+        result = Result(word=word, pos=pos, meaning=meaning, source_url=url)
+        if pos == "verb":
+            aspect_tags = {tag for sense in senses for tag in sense.get("tags", [])}
+            for template in entry.get("head_templates", []):
+                if template.get("name") == "pl-verb":
+                    args = template.get("args", {})
+                    code = args.get("1", "")
+                    result.aspect = {"pf": "perfective", "impf": "imperfective"}.get(code, "")
+                    result.partner = args.get("impf" if code == "pf" else "pf", "")
+                    break
+            result.aspect = result.aspect or next((t for t in ("perfective", "imperfective") if t in aspect_tags), "")
+            if not result.partner:
+                opposite = "imperfective" if result.aspect == "perfective" else "perfective"
+                result.partner = _select(forms, {opposite})
+            tense = "future" if result.aspect == "perfective" else "present"
+            result.forms = {
+                "I": _select(forms, {tense, "singular", "first-person"}),
+                "they": _select(forms, {tense, "plural", "third-person"}),
+                "past_m": _select(forms, {"past", "masculine", "singular", "third-person"}),
+                "imperative": _select(forms, {"imperative", "singular"}, {"third-person", "first-person"}),
+            }
+        else:
+            noun_tags = {tag for sense in senses for tag in sense.get("tags", [])}
+            result.gender = next((g for g in ("masculine", "feminine", "neuter") if g in noun_tags), "")
+            result.forms = {
+                "genitive_sg": _select(forms, {"genitive", "singular"}),
+                "nominative_pl": _select(forms, {"nominative", "plural"}),
+            }
+        generated, result.note = _morfeusz_forms(word, pos)
+        for key, value in generated.items():
+            if value:
+                result.forms[key] = value
+        results.append(result)
+    return results
