@@ -71,10 +71,14 @@ def _morfeusz_forms(word: str, pos: str) -> tuple[dict[str, str], str]:
         def get(prefix: str) -> str:
             return next((form for form, lemma, tag, *_ in generated if lemma == word and tag.startswith(prefix)), "")
         if pos == "verb":
-            found = {"I": get("fin:sg:pri:"), "they": get("fin:pl:ter:"),
-                     "past_m": get("praet:sg:m"), "imperative": get("impt:sg:sec:")}
+            found = {"ja": get("fin:sg:pri:"), "ty": get("fin:sg:sec:")}
         else:
-            found = {"genitive_sg": get("subst:sg:gen:"), "nominative_pl": get("subst:pl:nom:")}
+            found = {
+                "nominative_singular": get("subst:sg:nom:"),
+                "nominative_plural": get("subst:pl:nom:"),
+                "genitive_singular": get("subst:sg:gen:"),
+                "genitive_plural": get("subst:pl:gen:"),
+            }
         return found, "Morfeusz 2: generated forms available." if any(found.values()) else "Morfeusz 2: no matching forms found."
     except Exception as exc:
         return {}, f"Morfeusz 2 unavailable: {exc}"
@@ -105,17 +109,17 @@ def lookup(word: str, pos: str) -> list[Result]:
                 result.partner = _select(forms, {opposite})
             tense = "future" if result.aspect == "perfective" else "present"
             result.forms = {
-                "I": _select(forms, {tense, "singular", "first-person"}),
-                "they": _select(forms, {tense, "plural", "third-person"}),
-                "past_m": _select(forms, {"past", "masculine", "singular", "third-person"}),
-                "imperative": _select(forms, {"imperative", "singular"}, {"third-person", "first-person"}),
+                "ja": _select(forms, {tense, "singular", "first-person"}),
+                "ty": _select(forms, {tense, "singular", "second-person"}),
             }
         else:
             noun_tags = {tag for sense in senses for tag in sense.get("tags", [])}
             result.gender = next((g for g in ("masculine", "feminine", "neuter") if g in noun_tags), "")
             result.forms = {
-                "genitive_sg": _select(forms, {"genitive", "singular"}),
-                "nominative_pl": _select(forms, {"nominative", "plural"}),
+                "nominative_singular": _select(forms, {"nominative", "singular"}) or word,
+                "nominative_plural": _select(forms, {"nominative", "plural"}),
+                "genitive_singular": _select(forms, {"genitive", "singular"}),
+                "genitive_plural": _select(forms, {"genitive", "plural"}),
             }
         generated, result.note = _morfeusz_forms(word, pos)
         for key, value in generated.items():

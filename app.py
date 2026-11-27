@@ -63,7 +63,10 @@ QPushButton#primaryButton { background: #3f79b8; color: #ffffff; border-color: #
 QPushButton#primaryButton:hover { background: #4d8aca; }
 """
 
-FIELDS = ["language", "type", "word", "meaning", "aspect", "partner", "gender", "I", "they", "past_m", "imperative", "genitive_sg", "nominative_pl", "source"]
+VERB_FIELDS = ["infinitive", "aspect", "ja", "ty", "aspect_partner"]
+NOUN_FIELDS = ["gender", "nominative_singular", "nominative_plural", "genitive_singular", "genitive_plural"]
+FIELDS_BY_TYPE = {"verb": VERB_FIELDS, "noun": NOUN_FIELDS}
+EXPORT_FIELDS_BY_TYPE = {kind: ["english", "polish", "type", *fields] for kind, fields in FIELDS_BY_TYPE.items()}
 
 
 class Signals(QObject):
@@ -80,7 +83,7 @@ class MainWindow(QMainWindow):
         self.signals = Signals()
         self.signals.finished.connect(self.lookup_finished)
         self.results: list[Result] = []
-        self.queue: list[dict[str, str]] = []
+        self.queue: list[tuple[str, dict[str, str]]] = []
         self.current: Result | None = None
 
         root = QWidget()
@@ -145,18 +148,20 @@ class MainWindow(QMainWindow):
         form = QFormLayout(group)
         form.setHorizontalSpacing(18)
         form.setVerticalSpacing(9)
-        form.addRow(QLabel("Dictionary details from Kaikki · inflected forms from Morfeusz 2 or Kaikki"))
+        form.addRow(QLabel("Aspect partner and gender from Kaikki · inflected forms from Morfeusz 2 or Kaikki"))
         self.editors = {}
         self.field_labels = {}
         labels = {
-            "meaning": "Meaning / translation", "aspect": "Verb aspect",
-            "partner": "Opposite-aspect verb", "gender": "Noun gender",
-            "I": "Present/future · 1st person singular (ja)",
-            "they": "Present/future · 3rd person plural (oni/one)",
-            "past_m": "Past · 3rd person singular masculine (on)",
-            "imperative": "Imperative · 2nd person singular (ty)",
-            "genitive_sg": "Genitive singular (kogo? czego?)",
-            "nominative_pl": "Nominative plural (kto? co?)",
+            "infinitive": "Infinitive",
+            "aspect": "Aspect (perfective / imperfective)",
+            "ja": "Ja · 1st person singular",
+            "ty": "Ty · 2nd person singular",
+            "aspect_partner": "Aspect partner (if any)",
+            "gender": "Gender",
+            "nominative_singular": "Nominative singular (kto? co?)",
+            "nominative_plural": "Nominative plural (kto? co?)",
+            "genitive_singular": "Genitive singular (kogo? czego?)",
+            "genitive_plural": "Genitive plural (kogo? czego?)",
         }
         for key, label in labels.items():
             editor = QLineEdit()
@@ -189,7 +194,7 @@ class MainWindow(QMainWindow):
     def update_fields(self):
         verb = self.pos.currentText() == "Verb"
         for key, editor in self.editors.items():
-            visible = key in (("meaning", "aspect", "partner", "I", "they", "past_m", "imperative") if verb else ("meaning", "gender", "genitive_sg", "nominative_pl"))
+            visible = key in (VERB_FIELDS if verb else NOUN_FIELDS)
             editor.setVisible(visible)
             self.field_labels[key].setVisible(visible)
 
@@ -223,24 +228,24 @@ class MainWindow(QMainWindow):
         if index < 0 or index >= len(self.results):
             return
         self.current = self.results[index]
-        values = {"meaning": self.current.meaning, "aspect": self.current.aspect, "partner": self.current.partner, "gender": self.current.gender, **self.current.forms}
+        values = {"infinitive": self.current.word, "aspect": self.current.aspect, "aspect_partner": self.current.partner, "gender": self.current.gender, "nominative_singular": self.current.word, **self.current.forms}
         for key, editor in self.editors.items():
             editor.setText(values.get(key, ""))
             editor.setCursorPosition(0)
-        tense = "Future" if self.current.aspect == "perfective" else "Present" if self.current.aspect == "imperfective" else "Present/future"
-        self.field_labels["I"].setText(f"{tense} · 1st person singular (ja)")
-        self.field_labels["they"].setText(f"{tense} · 3rd person plural (oni/one)")
         self.status.setText(f"Kaikki entry loaded · {self.current.note}")
         self.status.setToolTip(self.current.source_url)
 
     def add_to_queue(self):
         if not self.current:
             return
-        row = {key: "" for key in FIELDS}
-        row.update({"language": "Polish", "type": self.current.pos, "word": self.current.word, "source": self.current.source_url})
-        row.update({key: editor.text().strip() for key, editor in self.editors.items()})
-        self.queue.append(row)
-        self.list_widget.addItem(f"{row['word']} ({row['type']}) — {row['meaning'][:65]}")
+        kind = self.current.pos
+        row = {key: self.editors[key].text().strip() for key in FIELDS_BY_TYPE[kind]}
+        headword = row["infinitive"] if kind == "verb" else row["nominative_singular"]
+        row["english"] = self.current.meaning
+        row["polish"] = headword
+        row["type"] = kind
+        self.queue.append((kind, row))
+        self.list_widget.addItem(f"{headword}  ·  {kind}")
 
     def export_csv(self):
         if not self.queue:
@@ -249,11 +254,20 @@ class MainWindow(QMainWindow):
         filename, _ = QFileDialog.getSaveFileName(self, "Export Anki CSV", str(Path.home() / "anki_vocab.csv"), "CSV files (*.csv)")
         if not filename:
             return
-        with open(filename, "w", encoding="utf-8", newline="") as output:
-            writer = csv.DictWriter(output, fieldnames=FIELDS)
-            writer.writeheader()
-            writer.writerows(self.queue)
-        self.status.setText(f"Exported {len(self.queue)} entries to {filename}")
+        path = Path(filename)
+        kinds = {kind for kind, _ in self.queue}
+        outputs = []
+        for kind in ("verb", "noun"):
+            rows = [row for item_kind, row in self.queue if item_kind == kind]
+            if not rows:
+                continue
+            target = path if len(kinds) == 1 else path.with_name(f"{path.stem}_{kind}s{path.suffix}")
+            with target.open("w", encoding="utf-8", newline="") as output:
+                writer = csv.DictWriter(output, fieldnames=EXPORT_FIELDS_BY_TYPE[kind])
+                writer.writeheader()
+                writer.writerows(rows)
+            outputs.append(str(target))
+        self.status.setText(f"Exported {len(self.queue)} entries to {', '.join(outputs)}")
 
 
 if __name__ == "__main__":
