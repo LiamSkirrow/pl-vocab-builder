@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
@@ -10,6 +11,8 @@ from lookup import Result, lookup
 
 POLISH_HEADERS = {"polish", "word", "words", "vocab", "vocabulary", "polish word", "polish words"}
 ENGLISH_HEADERS = {"english", "translation", "meaning", "definition", "english translation"}
+ASPECTS = {"perfective", "imperfective"}
+ASPECT_SUFFIX = re.compile(r"\s*\((?:perfective|imperfective|perf\.?|imperf\.?)\)\s*$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -71,16 +74,26 @@ def distinct_meanings(results: list[Result]) -> list[Result]:
     return unique
 
 
+def english_with_aspect(english: str, aspect: str) -> str:
+    """Append the verified verb aspect, replacing an existing aspect suffix."""
+    return f"{ASPECT_SUFFIX.sub('', english).rstrip()} ({aspect})"
+
+
 def lookup_batch(words: list[ImportWord], pos: str, progress: Callable[[int, int, str], None] | None = None) -> list[LookupOutcome]:
     outcome = []
     for index, item in enumerate(words, start=1):
         try:
             found = lookup(item.word, pos)
-            if item.english is not None:
+            if item.english is not None and pos == "verb":
+                match = next((result for result in found if result.aspect in ASPECTS), None)
+                candidates = [replace(match, meaning=english_with_aspect(item.english, match.aspect))] if match else []
+                error = "" if candidates else "Could not determine the verb's aspect from a matching entry"
+            elif item.english is not None:
                 candidates = [replace(found[0], meaning=item.english)] if found else []
+                error = "" if candidates else "No matching word entry found"
             else:
                 candidates = distinct_meanings(found)
-            error = "" if candidates else "No matching word entry found"
+                error = "" if candidates else "No matching word entry found"
         except Exception as exc:
             candidates, error = [], str(exc)
         outcome.append(LookupOutcome(item.word, candidates, error, item.english is not None))

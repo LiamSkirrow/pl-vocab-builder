@@ -87,13 +87,20 @@ def _morfeusz_forms(word: str, pos: str) -> tuple[dict[str, str], str]:
 
 
 def lookup(word: str, pos: str) -> list[Result]:
-    entries, url = fetch_entries(word)
+    word = " ".join(word.split())
+    reflexive = pos == "verb" and word.casefold().endswith(" się")
+    lemma = word[:-4] if reflexive else word
+    entries, url = fetch_entries(lemma)
     results = []
     for entry in entries:
-        if entry.get("lang_code") != "pl" or entry.get("pos") != pos or entry.get("word", "").casefold() != word.casefold():
+        if entry.get("lang_code") != "pl" or entry.get("pos") != pos or entry.get("word", "").casefold() != lemma.casefold():
             continue
         forms = entry.get("forms", [])
         senses = entry.get("senses", [])
+        if reflexive:
+            senses = [sense for sense in senses if "reflexive" in sense.get("tags", []) or "with się" in sense.get("raw_tags", [])]
+            if not senses:
+                continue
         result = Result(word=word, pos=pos, source_url=url)
         if pos == "verb":
             aspect_tags = {tag for sense in senses for tag in sense.get("tags", [])}
@@ -122,10 +129,14 @@ def lookup(word: str, pos: str) -> list[Result]:
                 "genitive_singular": _select(forms, {"genitive", "singular"}),
                 "genitive_plural": _select(forms, {"genitive", "plural"}),
             }
-        generated, result.note = _morfeusz_forms(word, pos)
+        generated, result.note = _morfeusz_forms(lemma, pos)
         for key, value in generated.items():
             if value:
                 result.forms[key] = value
+        if reflexive:
+            result.forms = {key: f"{value} się" if value else "" for key, value in result.forms.items()}
+            if result.partner:
+                result.partner = f"{result.partner} się"
         meanings = [sense.get("glosses", [])[-1] for sense in senses if sense.get("glosses")]
         for meaning in dict.fromkeys(meanings):
             results.append(replace(result, meaning=meaning))
