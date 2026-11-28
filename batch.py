@@ -2,29 +2,58 @@
 from __future__ import annotations
 
 import csv
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
 from lookup import Result, lookup
 
-HEADERS = {"polish", "word", "words", "vocab", "vocabulary", "polish word", "polish words"}
+POLISH_HEADERS = {"polish", "word", "words", "vocab", "vocabulary", "polish word", "polish words"}
+ENGLISH_HEADERS = {"english", "translation", "meaning", "definition", "english translation"}
 
 
-def read_word_csv(path: str | Path) -> list[str]:
-    words: list[str] = []
-    seen: set[str] = set()
+@dataclass(frozen=True)
+class ImportWord:
+    word: str
+    english: str | None = None
+
+
+@dataclass
+class LookupOutcome:
+    word: str
+    candidates: list[Result]
+    error: str = ""
+    supplied_english: bool = False
+
+
+def read_word_csv(path: str | Path) -> list[ImportWord]:
+    words: list[ImportWord] = []
+    seen: set[tuple[str, str | None]] = set()
+    width: int | None = None
     with Path(path).open("r", encoding="utf-8-sig", newline="") as source:
         for number, row in enumerate(csv.reader(source), start=1):
-            if not row or (len(row) == 1 and not row[0].strip()):
+            if not row or all(not cell.strip() for cell in row):
                 continue
-            if len(row) != 1:
-                raise ValueError(f"Row {number} has {len(row)} columns; the import needs exactly one Polish-word column.")
+            if width is None:
+                width = len(row)
+                if width not in (1, 2):
+                    raise ValueError("The import needs one Polish column, or Polish and English columns.")
+                if row[0].strip().casefold() in POLISH_HEADERS and (
+                    width == 1 or row[1].strip().casefold() in ENGLISH_HEADERS
+                ):
+                    continue
+            if len(row) != width:
+                raise ValueError(f"Row {number} has {len(row)} columns; expected {width}.")
             word = row[0].strip()
-            if not words and word.casefold() in HEADERS:
-                continue
-            if word.casefold() not in seen:
-                words.append(word)
-                seen.add(word.casefold())
+            english = row[1].strip() if width == 2 else None
+            if not word:
+                raise ValueError(f"Row {number} has no Polish word.")
+            if width == 2 and not english:
+                raise ValueError(f"Row {number} has no English translation.")
+            key = (word.casefold(), english.casefold() if english is not None else None)
+            if key not in seen:
+                words.append(ImportWord(word, english))
+                seen.add(key)
     if not words:
         raise ValueError("The CSV has no Polish words to import.")
     return words
@@ -42,15 +71,19 @@ def distinct_meanings(results: list[Result]) -> list[Result]:
     return unique
 
 
-def lookup_batch(words: list[str], pos: str, progress: Callable[[int, int, str], None] | None = None) -> list[tuple[str, list[Result], str]]:
+def lookup_batch(words: list[ImportWord], pos: str, progress: Callable[[int, int, str], None] | None = None) -> list[LookupOutcome]:
     outcome = []
-    for index, word in enumerate(words, start=1):
+    for index, item in enumerate(words, start=1):
         try:
-            candidates = distinct_meanings(lookup(word, pos))
-            error = "" if candidates else "No matching definition found"
+            found = lookup(item.word, pos)
+            if item.english is not None:
+                candidates = [replace(found[0], meaning=item.english)] if found else []
+            else:
+                candidates = distinct_meanings(found)
+            error = "" if candidates else "No matching word entry found"
         except Exception as exc:
             candidates, error = [], str(exc)
-        outcome.append((word, candidates, error))
+        outcome.append(LookupOutcome(item.word, candidates, error, item.english is not None))
         if progress:
-            progress(index, len(words), word)
+            progress(index, len(words), item.word)
     return outcome

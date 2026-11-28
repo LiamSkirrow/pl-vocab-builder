@@ -2,18 +2,21 @@
 from __future__ import annotations
 
 import csv
+import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtGui import QFont
+from PySide6.QtMultimedia import QSoundEffect
 from PySide6.QtWidgets import (
     QApplication, QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget, QMainWindow,
     QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
 
+from audio import ensure_audio
 from batch import lookup_batch, read_word_csv
 from lookup import Result, lookup
 
@@ -69,7 +72,7 @@ QPushButton#primaryButton:hover { background: #4d8aca; }
 VERB_FIELDS = ["infinitive", "aspect", "ja", "ty", "aspect_partner"]
 NOUN_FIELDS = ["gender", "nominative_singular", "nominative_plural", "genitive_singular", "genitive_plural"]
 FIELDS_BY_TYPE = {"verb": VERB_FIELDS, "noun": NOUN_FIELDS}
-EXPORT_FIELDS_BY_TYPE = {kind: ["english", "polish", "type", *fields] for kind, fields in FIELDS_BY_TYPE.items()}
+EXPORT_FIELDS_BY_TYPE = {kind: ["english", "polish", "type", *fields, "audio"] for kind, fields in FIELDS_BY_TYPE.items()}
 
 
 class Signals(QObject):
@@ -139,6 +142,10 @@ class MainWindow(QMainWindow):
         self.pending_review: list[tuple[str, list[Result]]] = []
         self.batch_busy = False
         self.review_import = False
+        self.import_has_english = False
+        self.preview_audio_path = ""
+        self.sound = QSoundEffect(self)
+        self.sound.setVolume(1.0)
 
         root = QWidget()
         root.setObjectName("root")
@@ -190,7 +197,7 @@ class MainWindow(QMainWindow):
         query.addWidget(self.import_button)
         search_layout.addLayout(query)
         self.review_checkbox = QCheckBox("Review definitions during CSV import")
-        self.review_checkbox.setToolTip("Off: use the first Wiktionary definition for each word. On: choose or merge definitions yourself.")
+        self.review_checkbox.setToolTip("For one-column CSVs: off uses the first dictionary meaning; on lets you choose or merge meanings. Two-column CSVs always use their supplied English text.")
         self.review_checkbox.toggled.connect(lambda checked: self.review_checkbox.setText(("✓ " if checked else "") + "Review definitions during CSV import"))
         search_layout.addWidget(self.review_checkbox)
         layout.addWidget(search_card)
@@ -230,6 +237,16 @@ class MainWindow(QMainWindow):
             field_label = QLabel(label)
             self.field_labels[key] = field_label
             form.addRow(field_label, editor)
+        self.play_button = QPushButton("▶  Play pronunciation")
+        self.play_button.setEnabled(False)
+        self.play_button.clicked.connect(self.play_current_audio)
+        self.audio_label = QLabel("Audio will be generated when a word is looked up.")
+        self.audio_label.setObjectName("hint")
+        audio_row = QHBoxLayout()
+        audio_row.setSpacing(12)
+        audio_row.addWidget(self.play_button)
+        audio_row.addWidget(self.audio_label, 1)
+        form.addRow("Pronunciation", audio_row)
         layout.addWidget(group)
         export_group = QGroupBox("Export list")
         export_group.setObjectName("exportCard")
@@ -259,12 +276,23 @@ class MainWindow(QMainWindow):
             lambda: self.remove_button.setEnabled(bool(self.list_widget.selectedItems()))
         )
         self.list_widget.setMinimumHeight(85)
+        self.list_widget.itemDoubleClicked.connect(self.play_queued_audio)
+        self.list_widget.setToolTip("Double-click an entry to hear its pronunciation.")
         export_layout.addWidget(self.list_widget)
         layout.addWidget(export_group, 1)
         self.pos.currentIndexChanged.connect(self.update_fields)
         self.update_fields()
 
     def update_fields(self):
+        self.current = None
+        self.results = []
+        self.entry_choice.clear()
+        self.entry_choice.hide()
+        self.preview_audio_path = ""
+        self.play_button.setEnabled(False)
+        self.audio_label.setText("Audio will be generated when a word is looked up.")
+        for editor in self.editors.values():
+            editor.clear()
         verb = self.pos.currentText() == "Verb"
         for key, editor in self.editors.items():
             visible = key in (VERB_FIELDS if verb else NOUN_FIELDS)
@@ -283,7 +311,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Could not import CSV", str(exc))
             return
         kind = self.pos.currentText().lower()
-        self.review_import = self.review_checkbox.isChecked()
+        self.import_has_english = words[0].english is not None
+        self.review_import = self.review_checkbox.isChecked() and not self.import_has_english
         self.batch_busy = True
         self.search.setEnabled(False)
         self.import_button.setEnabled(False)
@@ -307,16 +336,17 @@ class MainWindow(QMainWindow):
             return
         added = 0
         failures = []
-        for word, candidates, problem in outcomes:
-            if not candidates:
-                failures.append(f"{word}: {problem}")
-            elif self.review_import:
-                self.pending_review.append((word, candidates))
+        for outcome in outcomes:
+            if not outcome.candidates:
+                failures.append(f"{outcome.word}: {outcome.error}")
+            elif self.review_import and not outcome.supplied_english:
+                self.pending_review.append((outcome.word, outcome.candidates))
             else:
-                self.queue_result(candidates[0])
+                self.queue_result(outcome.candidates[0])
                 added += 1
         self.update_review_button()
-        mode = "First dictionary definition used" if not self.review_import else "Manual definition review"
+        mode = ("Using supplied English translations" if self.import_has_english else
+                "Manual definition review" if self.review_import else "First dictionary definition used")
         self.status.setText(f"{mode} · added {added} · {len(self.pending_review)} to review · {len(failures)} not found")
         if failures:
             QMessageBox.information(self, "Words needing attention", "No card was added for:\n\n" + "\n".join(failures[:30]))
@@ -354,6 +384,9 @@ class MainWindow(QMainWindow):
         self.entry_choice.clear()
         self.entry_choice.hide()
         self.current = None
+        self.preview_audio_path = ""
+        self.play_button.setEnabled(False)
+        self.audio_label.setText("Generating pronunciation…")
         future = self.pool.submit(lookup, word, self.pos.currentText().lower())
         future.add_done_callback(lambda f: self.signals.finished.emit(f.result() if not f.exception() else None, f.exception()))
 
@@ -361,10 +394,12 @@ class MainWindow(QMainWindow):
         self.search.setEnabled(True)
         if error:
             self.status.setText(str(error))
+            self.audio_label.setText("Audio unavailable.")
             return
         self.results = results
         if not results:
             self.status.setText("No matching entry found. Check spelling or try another word.")
+            self.audio_label.setText("No pronunciation generated.")
             return
         for i, result in enumerate(results, 1):
             self.entry_choice.addItem(f"Entry {i}: {result.meaning[:85]}")
@@ -381,6 +416,29 @@ class MainWindow(QMainWindow):
             editor.setCursorPosition(0)
         self.status.setText(f"Kaikki entry loaded · {self.current.note}")
         self.status.setToolTip(self.current.source_url)
+        self.preview_audio_path = self.current.audio_path
+        self.play_button.setEnabled(bool(self.preview_audio_path))
+        self.audio_label.setText("Polish WAV ready" if self.preview_audio_path else f"Audio unavailable: {self.current.audio_error}")
+        self.audio_label.setToolTip(self.preview_audio_path or self.current.audio_error)
+
+    def play_audio(self, path: str):
+        if not path or not Path(path).is_file():
+            self.status.setText("Pronunciation file is unavailable.")
+            return
+        self.sound.stop()
+        self.sound.setSource(QUrl.fromLocalFile(path))
+        self.sound.play()
+
+    def play_current_audio(self):
+        self.play_audio(self.preview_audio_path)
+
+    def play_queued_audio(self, item):
+        self.play_audio(self.queue[self.list_widget.row(item)][1].get("_audio_path", ""))
+
+    @staticmethod
+    def attach_audio(row: dict[str, str], path: str):
+        row["_audio_path"] = path
+        row["audio"] = f"[sound:{Path(path).name}]" if path and Path(path).is_file() else ""
 
     def queue_result(self, result: Result, english: str | None = None):
         kind = result.pos
@@ -391,6 +449,7 @@ class MainWindow(QMainWindow):
         headword = row["infinitive"] if kind == "verb" else row["nominative_singular"]
         row.update({"english": result.meaning if english is None else english,
                     "polish": headword, "type": kind})
+        self.attach_audio(row, result.audio_path)
         self.queue.append((kind, row))
         self.list_widget.addItem(f"{headword}  ·  {kind}  ·  {row['english'][:55]}")
 
@@ -403,6 +462,14 @@ class MainWindow(QMainWindow):
         row["english"] = self.current.meaning
         row["polish"] = headword
         row["type"] = kind
+        audio_path = self.current.audio_path
+        if headword != self.current.word:
+            try:
+                audio_path = str(ensure_audio(headword))
+            except Exception as exc:
+                audio_path = ""
+                self.status.setText(f"Audio unavailable for {headword}: {exc}")
+        self.attach_audio(row, audio_path)
         self.queue.append((kind, row))
         self.list_widget.addItem(f"{headword}  ·  {kind}")
 
@@ -423,6 +490,20 @@ class MainWindow(QMainWindow):
         if not filename:
             return
         path = Path(filename)
+        media_dir = path.with_name(f"{path.stem}_media")
+        copied = set()
+        missing_audio = 0
+        for _, row in self.queue:
+            source = Path(row.get("_audio_path", ""))
+            if source.is_file():
+                media_dir.mkdir(parents=True, exist_ok=True)
+                if source.name not in copied:
+                    shutil.copy2(source, media_dir / source.name)
+                    copied.add(source.name)
+                row["audio"] = f"[sound:{source.name}]"
+            else:
+                row["audio"] = ""
+                missing_audio += 1
         kinds = {kind for kind, _ in self.queue}
         outputs = []
         for kind in ("verb", "noun"):
@@ -433,9 +514,12 @@ class MainWindow(QMainWindow):
             with target.open("w", encoding="utf-8", newline="") as output:
                 writer = csv.DictWriter(output, fieldnames=EXPORT_FIELDS_BY_TYPE[kind])
                 writer.writeheader()
-                writer.writerows(rows)
+                writer.writerows({field: row.get(field, "") for field in EXPORT_FIELDS_BY_TYPE[kind]} for row in rows)
             outputs.append(str(target))
-        self.status.setText(f"Exported {len(self.queue)} entries to {', '.join(outputs)}")
+        summary = f"Exported {len(self.queue)} entries and {len(copied)} WAV files to {media_dir if copied else path.parent}"
+        if missing_audio:
+            summary += f" · {missing_audio} entries have no audio"
+        self.status.setText(summary)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,8 @@ class Result:
     forms: dict[str, str] = field(default_factory=dict)
     source_url: str = ""
     note: str = ""
+    audio_path: str = ""
+    audio_error: str = ""
 
 
 def kaikki_url(word: str) -> str:
@@ -127,4 +129,15 @@ def lookup(word: str, pos: str) -> list[Result]:
         meanings = [sense.get("glosses", [])[-1] for sense in senses if sense.get("glosses")]
         for meaning in dict.fromkeys(meanings):
             results.append(replace(result, meaning=meaning))
+        if not meanings:
+            results.append(result)
+    if results:
+        try:
+            from audio import ensure_audio
+            audio_path = str(ensure_audio(word))
+            for result in results:
+                result.audio_path = audio_path
+        except Exception as exc:
+            for result in results:
+                result.audio_error = str(exc)
     return results
