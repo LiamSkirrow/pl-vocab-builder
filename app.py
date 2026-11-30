@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from audio import ensure_audio
-from batch import lookup_batch, read_word_csv
+from batch import generate_sentence, generate_sentence_batch, lookup_batch, read_sentence_csv, read_word_csv
 from lookup import Result, lookup
 
 STYLE = """
@@ -74,6 +74,7 @@ NOUN_FIELDS = ["gender", "nominative_singular", "nominative_plural", "genitive_s
 ADJECTIVE_FIELDS = ["positive", "nominative_plural_masculine_personal", "comparative", "superlative"]
 FIELDS_BY_TYPE = {"verb": VERB_FIELDS, "noun": NOUN_FIELDS, "adjective": ADJECTIVE_FIELDS}
 EXPORT_FIELDS_BY_TYPE = {kind: ["english", "polish", "type", *fields, "audio"] for kind, fields in FIELDS_BY_TYPE.items()}
+EXPORT_FIELDS_BY_TYPE["sentence"] = ["english", "polish", "audio"]
 
 
 class Signals(QObject):
@@ -144,6 +145,7 @@ class MainWindow(QMainWindow):
         self.batch_busy = False
         self.review_import = False
         self.import_has_english = False
+        self.import_kind = ""
         self.preview_audio_path = ""
         self.sound = QSoundEffect(self)
         self.sound.setVolume(1.0)
@@ -174,8 +176,8 @@ class MainWindow(QMainWindow):
         self.language.addItem("Polish")
         self.pos = QComboBox()
         self.pos.setView(QListView())
-        self.pos.addItems(["Verb", "Noun", "Adjective"])
-        for caption, widget in (("LANGUAGE", self.language), ("WORD TYPE", self.pos)):
+        self.pos.addItems(["Verb", "Noun", "Adjective", "Sentence"])
+        for caption, widget in (("LANGUAGE", self.language), ("ENTRY TYPE", self.pos)):
             column = QVBoxLayout()
             label = QLabel(caption)
             label.setObjectName("fieldCaption")
@@ -197,6 +199,14 @@ class MainWindow(QMainWindow):
         query.addWidget(self.search)
         query.addWidget(self.import_button)
         search_layout.addLayout(query)
+        english_row = QHBoxLayout()
+        self.english_label = QLabel("English translation")
+        self.english = QLineEdit()
+        self.english.setPlaceholderText("Type the English translation")
+        self.english.returnPressed.connect(self.start_lookup)
+        english_row.addWidget(self.english_label)
+        english_row.addWidget(self.english, 1)
+        search_layout.addLayout(english_row)
         self.review_checkbox = QCheckBox("Review definitions during CSV import")
         self.review_checkbox.setToolTip("For one-column CSVs: off uses the first dictionary meaning; on lets you choose or merge meanings. Two-column CSVs always use their supplied English text.")
         self.review_checkbox.toggled.connect(lambda checked: self.review_checkbox.setText(("✓ " if checked else "") + "Review definitions during CSV import"))
@@ -213,11 +223,13 @@ class MainWindow(QMainWindow):
         self.entry_choice.hide()
         layout.addWidget(self.entry_choice)
         group = QGroupBox("Review and edit")
+        self.review_group = group
         group.setObjectName("reviewCard")
         form = QFormLayout(group)
         form.setHorizontalSpacing(18)
         form.setVerticalSpacing(9)
-        form.addRow(QLabel("Meanings and adjective forms from Kaikki · verb and noun forms from Morfeusz 2 or Kaikki"))
+        self.review_hint = QLabel("Meanings and adjective forms from Kaikki · verb and noun forms from Morfeusz 2 or Kaikki")
+        form.addRow(self.review_hint)
         self.editors = {}
         self.field_labels = {}
         labels = {
@@ -295,10 +307,19 @@ class MainWindow(QMainWindow):
         self.entry_choice.hide()
         self.preview_audio_path = ""
         self.play_button.setEnabled(False)
-        self.audio_label.setText("Audio will be generated when a word is looked up.")
+        self.audio_label.setText("Audio will be generated for the sentence." if self.pos.currentText() == "Sentence" else "Audio will be generated when a word is looked up.")
         for editor in self.editors.values():
             editor.clear()
-        fields = FIELDS_BY_TYPE[self.pos.currentText().lower()]
+        sentence = self.pos.currentText() == "Sentence"
+        fields = [] if sentence else FIELDS_BY_TYPE[self.pos.currentText().lower()]
+        self.english_label.setVisible(sentence)
+        self.english.setVisible(sentence)
+        self.review_checkbox.setVisible(not sentence)
+        self.review_group.setTitle("Pronunciation" if sentence else "Review and edit")
+        self.review_hint.setVisible(not sentence)
+        self.word.setPlaceholderText("Type a Polish sentence" if sentence else "Type a Polish word, e.g. pisać, dom, or dobry")
+        self.search.setText("Generate audio" if sentence else "Look up")
+        self.status.setText("Enter a Polish sentence and its English translation." if sentence else "Enter a word to inspect its Kaikki entry and check Morfeusz 2.")
         for key, editor in self.editors.items():
             visible = key in fields
             editor.setVisible(visible)
@@ -307,15 +328,17 @@ class MainWindow(QMainWindow):
     def import_csv(self):
         if self.batch_busy:
             return
-        filename, _ = QFileDialog.getOpenFileName(self, "Import Polish words", str(Path.home()), "CSV files (*.csv);;All files (*)")
+        title = "Import Polish sentences" if self.pos.currentText() == "Sentence" else "Import Polish words"
+        filename, _ = QFileDialog.getOpenFileName(self, title, str(Path.home()), "CSV files (*.csv);;All files (*)")
         if not filename:
             return
+        kind = self.pos.currentText().lower()
         try:
-            words = read_word_csv(filename)
+            words = read_sentence_csv(filename) if kind == "sentence" else read_word_csv(filename)
         except (OSError, UnicodeError, ValueError) as exc:
             QMessageBox.warning(self, "Could not import CSV", str(exc))
             return
-        kind = self.pos.currentText().lower()
+        self.import_kind = kind
         self.import_has_english = words[0].english is not None
         self.review_import = self.review_checkbox.isChecked() and not self.import_has_english
         self.batch_busy = True
@@ -323,12 +346,14 @@ class MainWindow(QMainWindow):
         self.import_button.setEnabled(False)
         self.pos.setEnabled(False)
         self.review_checkbox.setEnabled(False)
-        self.status.setText(f"Looking up 0 of {len(words)} {kind}s…")
-        future = self.pool.submit(lookup_batch, words, kind, self.signals.batch_progress.emit)
+        self.status.setText(f"Generating audio for 0 of {len(words)} sentences…" if kind == "sentence" else f"Looking up 0 of {len(words)} {kind}s…")
+        future = (self.pool.submit(generate_sentence_batch, words, self.signals.batch_progress.emit)
+                  if kind == "sentence" else self.pool.submit(lookup_batch, words, kind, self.signals.batch_progress.emit))
         future.add_done_callback(lambda f: self.signals.batch_finished.emit(f.result() if not f.exception() else None, f.exception()))
 
     def batch_lookup_progress(self, done: int, total: int, word: str):
-        self.status.setText(f"Looking up {done} of {total}: {word}")
+        action = "Generated audio for" if self.import_kind == "sentence" else "Looking up"
+        self.status.setText(f"{action} {done} of {total}: {word}")
 
     def batch_lookup_finished(self, outcomes, error):
         self.batch_busy = False
@@ -350,11 +375,12 @@ class MainWindow(QMainWindow):
                 self.queue_result(outcome.candidates[0])
                 added += 1
         self.update_review_button()
-        mode = ("Using supplied English translations" if self.import_has_english else
+        mode = ("Sentence audio generated" if self.import_kind == "sentence" else
+                "Using supplied English translations" if self.import_has_english else
                 "Manual definition review" if self.review_import else "First dictionary definition used")
-        self.status.setText(f"{mode} · added {added} · {len(self.pending_review)} to review · {len(failures)} not found")
+        self.status.setText(f"{mode} · added {added} · {len(self.pending_review)} to review · {len(failures)} failed")
         if failures:
-            QMessageBox.information(self, "Words needing attention", "No card was added for:\n\n" + "\n".join(failures[:30]))
+            QMessageBox.information(self, "Entries needing attention", "No card was added for:\n\n" + "\n".join(failures[:30]))
         if self.pending_review:
             self.review_ambiguities()
 
@@ -384,19 +410,29 @@ class MainWindow(QMainWindow):
         word = self.word.text().strip()
         if not word:
             return
+        sentence = self.pos.currentText() == "Sentence"
+        english = self.english.text().strip() if sentence else ""
+        if sentence and not english:
+            self.status.setText("Enter an English translation before generating audio.")
+            return
         self.search.setEnabled(False)
-        self.status.setText("Looking up…")
+        self.pos.setEnabled(False)
+        self.status.setText("Generating sentence audio…" if sentence else "Looking up…")
         self.entry_choice.clear()
         self.entry_choice.hide()
         self.current = None
         self.preview_audio_path = ""
         self.play_button.setEnabled(False)
         self.audio_label.setText("Generating pronunciation…")
-        future = self.pool.submit(lookup, word, self.pos.currentText().lower())
-        future.add_done_callback(lambda f: self.signals.finished.emit(f.result() if not f.exception() else None, f.exception()))
+        future = (self.pool.submit(generate_sentence, word, english) if sentence
+                  else self.pool.submit(lookup, word, self.pos.currentText().lower()))
+        future.add_done_callback(lambda f: self.signals.finished.emit(
+            [f.result()] if sentence and not f.exception() else f.result() if not f.exception() else None,
+            f.exception()))
 
     def lookup_finished(self, results, error):
         self.search.setEnabled(True)
+        self.pos.setEnabled(True)
         if error:
             self.status.setText(str(error))
             self.audio_label.setText("Audio unavailable.")
@@ -405,6 +441,13 @@ class MainWindow(QMainWindow):
         if not results:
             self.status.setText("No matching entry found. Check spelling or try another word.")
             self.audio_label.setText("No pronunciation generated.")
+            return
+        if results[0].pos == "sentence":
+            self.current = results[0]
+            self.preview_audio_path = self.current.audio_path
+            self.play_button.setEnabled(bool(self.preview_audio_path))
+            self.audio_label.setText("Polish WAV ready")
+            self.status.setText("Sentence audio ready. Add it to the export list.")
             return
         for i, result in enumerate(results, 1):
             self.entry_choice.addItem(f"Entry {i}: {result.meaning[:85]}")
@@ -447,6 +490,12 @@ class MainWindow(QMainWindow):
 
     def queue_result(self, result: Result, english: str | None = None):
         kind = result.pos
+        if kind == "sentence":
+            row = {"english": result.meaning if english is None else english, "polish": result.word}
+            self.attach_audio(row, result.audio_path)
+            self.queue.append((kind, row))
+            self.list_widget.addItem(f"{result.word[:55]}  ·  sentence")
+            return
         values = {"infinitive": result.word, "aspect": result.aspect,
                   "aspect_partner": result.partner, "gender": result.gender,
                   "nominative_singular": result.word, "positive": result.word, **result.forms}
@@ -462,6 +511,9 @@ class MainWindow(QMainWindow):
         if not self.current:
             return
         kind = self.current.pos
+        if kind == "sentence":
+            self.queue_result(self.current)
+            return
         row = {key: self.editors[key].text().strip() for key in FIELDS_BY_TYPE[kind]}
         headword = row["infinitive"] if kind == "verb" else row["positive"] if kind == "adjective" else row["nominative_singular"]
         row["english"] = self.current.meaning
@@ -511,7 +563,7 @@ class MainWindow(QMainWindow):
                 missing_audio += 1
         kinds = {kind for kind, _ in self.queue}
         outputs = []
-        for kind in FIELDS_BY_TYPE:
+        for kind in EXPORT_FIELDS_BY_TYPE:
             rows = [row for item_kind, row in self.queue if item_kind == kind]
             if not rows:
                 continue

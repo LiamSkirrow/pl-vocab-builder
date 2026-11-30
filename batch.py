@@ -10,7 +10,8 @@ from typing import Callable
 from lookup import Result, lookup
 
 POLISH_HEADERS = {"polish", "word", "words", "vocab", "vocabulary", "polish word", "polish words"}
-ENGLISH_HEADERS = {"english", "translation", "meaning", "definition", "english translation"}
+ENGLISH_HEADERS = {"english", "translation", "meaning", "definition", "english translation", "english sentence"}
+SENTENCE_POLISH_HEADERS = {"polish", "polish sentence", "sentence"}
 ASPECTS = {"perfective", "imperfective"}
 ASPECT_SUFFIX = re.compile(r"\s*\((?:perfective|imperfective|perf\.?|imperf\.?)\)\s*$", re.IGNORECASE)
 
@@ -60,6 +61,46 @@ def read_word_csv(path: str | Path) -> list[ImportWord]:
     if not words:
         raise ValueError("The CSV has no Polish words to import.")
     return words
+
+
+def read_sentence_csv(path: str | Path) -> list[ImportWord]:
+    """Read Polish sentence and English translation columns."""
+    sentences: list[ImportWord] = []
+    with Path(path).open("r", encoding="utf-8-sig", newline="") as source:
+        for number, row in enumerate(csv.reader(source), start=1):
+            if not row or all(not cell.strip() for cell in row):
+                continue
+            if len(row) != 2:
+                raise ValueError(f"Row {number} must have exactly two columns: Polish sentence, English translation.")
+            polish, english = (cell.strip() for cell in row)
+            if not sentences and polish.casefold() in SENTENCE_POLISH_HEADERS and english.casefold() in ENGLISH_HEADERS:
+                continue
+            if not polish or not english:
+                raise ValueError(f"Row {number} needs both a Polish sentence and an English translation.")
+            sentences.append(ImportWord(polish, english))
+    if not sentences:
+        raise ValueError("The CSV has no sentences to import.")
+    return sentences
+
+
+def generate_sentence(polish: str, english: str) -> Result:
+    """Generate audio for the full sentence without a dictionary lookup."""
+    from audio import ensure_audio
+    return Result(word=polish, pos="sentence", meaning=english, audio_path=str(ensure_audio(polish)))
+
+
+def generate_sentence_batch(sentences: list[ImportWord], progress: Callable[[int, int, str], None] | None = None) -> list[LookupOutcome]:
+    outcomes = []
+    for index, item in enumerate(sentences, start=1):
+        try:
+            candidates = [generate_sentence(item.word, item.english or "")]
+            error = ""
+        except Exception as exc:
+            candidates, error = [], str(exc)
+        outcomes.append(LookupOutcome(item.word, candidates, error, True))
+        if progress:
+            progress(index, len(sentences), item.word)
+    return outcomes
 
 
 def distinct_meanings(results: list[Result]) -> list[Result]:

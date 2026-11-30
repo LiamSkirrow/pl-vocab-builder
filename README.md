@@ -1,6 +1,6 @@
 # Anki Vocab Builder (prototype)
 
-A small Polish verb, noun, and adjective lookup UI. It fetches a word's JSONL record from Kaikki, gets selected inflected forms from Morfeusz 2, generates a Polish WAV pronunciation with Piper, lets you review/edit the result, and exports UTF-8 CSV for Anki. It also imports one-column word lists for batch lookup.
+A small Polish verb, noun, and adjective lookup UI with sentence TTS export. It fetches a word's JSONL record from Kaikki, gets selected inflected forms from Morfeusz 2, generates a Polish WAV pronunciation with Piper, lets you review/edit the result, and exports UTF-8 CSV for Anki. It also imports one-column word lists for batch lookup.
 
 ## Batch import
 
@@ -9,6 +9,12 @@ For reflexive verbs, enter the full phrase (for example, `uczyć się`) in the s
 Choose **Verb**, **Noun**, or **Adjective**, then click **Import CSV…**. The UTF-8 CSV may contain one Polish-word column or two columns: Polish word first, English translation second. Headers such as `Polish` or `Polish,English` are optional. Blank rows and exact duplicate rows are skipped; two rows with the same Polish word but different translations are kept. Two-column rows need a non-empty English translation.
 
 For one-column files, the importer uses the first Wiktionary definition by default. This is dictionary order, not a frequency ranking. Tick **Review definitions during CSV import** to inspect every word instead. For two-column files, the supplied English translation is used; the review setting is ignored, while the relevant forms and audio are still looked up. For verbs, the output English field gains ` (perfective)` or ` (imperfective)` based on the looked-up Polish verb. If aspect cannot be determined, the word is reported instead of receiving a guess. Noun and adjective translations are unchanged. In the review dialog, select one meaning or several to combine their English text with commas, then click **Add selected**. **Review later** leaves the remaining words in the Review meanings queue. Words without a matching definition are reported and are not added. When merging meanings from different entries, the inflected forms come from the first selected entry.
+
+## Sentence audio
+
+Choose **Sentence** in the entry type menu. Enter a Polish sentence and its English translation, then click **Generate audio** and **Add to list**. This mode generates audio for the entire Polish sentence without a dictionary lookup.
+
+For batch input, choose **Sentence** and import a UTF-8 CSV with exactly two columns: Polish sentence first, English translation second. A `Polish,English` header is optional. Each successful row is added to the export list with its supplied translation unchanged. Failed audio generations are reported and omitted. Sentence export contains only `english`, `polish`, and `audio`; the audio cell uses Anki's `[sound:filename.wav]` format. WAV files go into the usual `<csv-name>_media` folder beside the exported CSV.
 
 ## Audio and Anki import
 
