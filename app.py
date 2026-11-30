@@ -71,7 +71,8 @@ QPushButton#primaryButton:hover { background: #4d8aca; }
 
 VERB_FIELDS = ["infinitive", "aspect", "ja", "ty", "aspect_partner"]
 NOUN_FIELDS = ["gender", "nominative_singular", "nominative_plural", "genitive_singular", "genitive_plural"]
-FIELDS_BY_TYPE = {"verb": VERB_FIELDS, "noun": NOUN_FIELDS}
+ADJECTIVE_FIELDS = ["positive", "nominative_plural_masculine_personal", "comparative", "superlative"]
+FIELDS_BY_TYPE = {"verb": VERB_FIELDS, "noun": NOUN_FIELDS, "adjective": ADJECTIVE_FIELDS}
 EXPORT_FIELDS_BY_TYPE = {kind: ["english", "polish", "type", *fields, "audio"] for kind, fields in FIELDS_BY_TYPE.items()}
 
 
@@ -173,7 +174,7 @@ class MainWindow(QMainWindow):
         self.language.addItem("Polish")
         self.pos = QComboBox()
         self.pos.setView(QListView())
-        self.pos.addItems(["Verb", "Noun"])
+        self.pos.addItems(["Verb", "Noun", "Adjective"])
         for caption, widget in (("LANGUAGE", self.language), ("WORD TYPE", self.pos)):
             column = QVBoxLayout()
             label = QLabel(caption)
@@ -185,7 +186,7 @@ class MainWindow(QMainWindow):
         query = QHBoxLayout()
         query.setSpacing(10)
         self.word = QLineEdit()
-        self.word.setPlaceholderText("Type a Polish word, e.g. pisać or dom")
+        self.word.setPlaceholderText("Type a Polish word, e.g. pisać, dom, or dobry")
         self.word.returnPressed.connect(self.start_lookup)
         self.search = QPushButton("Look up")
         self.search.setObjectName("primaryButton")
@@ -216,7 +217,7 @@ class MainWindow(QMainWindow):
         form = QFormLayout(group)
         form.setHorizontalSpacing(18)
         form.setVerticalSpacing(9)
-        form.addRow(QLabel("Aspect partner and gender from Kaikki · inflected forms from Morfeusz 2 or Kaikki"))
+        form.addRow(QLabel("Meanings and adjective forms from Kaikki · verb and noun forms from Morfeusz 2 or Kaikki"))
         self.editors = {}
         self.field_labels = {}
         labels = {
@@ -230,6 +231,10 @@ class MainWindow(QMainWindow):
             "nominative_plural": "Nominative plural (kto? co?)",
             "genitive_singular": "Genitive singular (kogo? czego?)",
             "genitive_plural": "Genitive plural (kogo? czego?)",
+            "positive": "Positive (base adjective)",
+            "nominative_plural_masculine_personal": "Nominative plural (masculine personal)",
+            "comparative": "Comparative",
+            "superlative": "Superlative",
         }
         for key, label in labels.items():
             editor = QLineEdit()
@@ -293,9 +298,9 @@ class MainWindow(QMainWindow):
         self.audio_label.setText("Audio will be generated when a word is looked up.")
         for editor in self.editors.values():
             editor.clear()
-        verb = self.pos.currentText() == "Verb"
+        fields = FIELDS_BY_TYPE[self.pos.currentText().lower()]
         for key, editor in self.editors.items():
-            visible = key in (VERB_FIELDS if verb else NOUN_FIELDS)
+            visible = key in fields
             editor.setVisible(visible)
             self.field_labels[key].setVisible(visible)
 
@@ -410,7 +415,7 @@ class MainWindow(QMainWindow):
         if index < 0 or index >= len(self.results):
             return
         self.current = self.results[index]
-        values = {"infinitive": self.current.word, "aspect": self.current.aspect, "aspect_partner": self.current.partner, "gender": self.current.gender, "nominative_singular": self.current.word, **self.current.forms}
+        values = {"infinitive": self.current.word, "aspect": self.current.aspect, "aspect_partner": self.current.partner, "gender": self.current.gender, "nominative_singular": self.current.word, "positive": self.current.word, **self.current.forms}
         for key, editor in self.editors.items():
             editor.setText(values.get(key, ""))
             editor.setCursorPosition(0)
@@ -444,9 +449,9 @@ class MainWindow(QMainWindow):
         kind = result.pos
         values = {"infinitive": result.word, "aspect": result.aspect,
                   "aspect_partner": result.partner, "gender": result.gender,
-                  "nominative_singular": result.word, **result.forms}
+                  "nominative_singular": result.word, "positive": result.word, **result.forms}
         row = {key: values.get(key, "") for key in FIELDS_BY_TYPE[kind]}
-        headword = row["infinitive"] if kind == "verb" else row["nominative_singular"]
+        headword = row["infinitive"] if kind == "verb" else row["positive"] if kind == "adjective" else row["nominative_singular"]
         row.update({"english": result.meaning if english is None else english,
                     "polish": headword, "type": kind})
         self.attach_audio(row, result.audio_path)
@@ -458,7 +463,7 @@ class MainWindow(QMainWindow):
             return
         kind = self.current.pos
         row = {key: self.editors[key].text().strip() for key in FIELDS_BY_TYPE[kind]}
-        headword = row["infinitive"] if kind == "verb" else row["nominative_singular"]
+        headword = row["infinitive"] if kind == "verb" else row["positive"] if kind == "adjective" else row["nominative_singular"]
         row["english"] = self.current.meaning
         row["polish"] = headword
         row["type"] = kind
@@ -506,7 +511,7 @@ class MainWindow(QMainWindow):
                 missing_audio += 1
         kinds = {kind for kind, _ in self.queue}
         outputs = []
-        for kind in ("verb", "noun"):
+        for kind in FIELDS_BY_TYPE:
             rows = [row for item_kind, row in self.queue if item_kind == kind]
             if not rows:
                 continue

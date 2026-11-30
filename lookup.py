@@ -74,13 +74,15 @@ def _morfeusz_forms(word: str, pos: str) -> tuple[dict[str, str], str]:
             return next((form for form, lemma, tag, *_ in generated if lemma == word and tag.startswith(prefix)), "")
         if pos == "verb":
             found = {"ja": get("fin:sg:pri:"), "ty": get("fin:sg:sec:")}
-        else:
+        elif pos == "noun":
             found = {
                 "nominative_singular": get("subst:sg:nom:"),
                 "nominative_plural": get("subst:pl:nom:"),
                 "genitive_singular": get("subst:sg:gen:"),
                 "genitive_plural": get("subst:pl:gen:"),
             }
+        else:
+            found = {}
         return found, "Morfeusz 2: generated forms available." if any(found.values()) else "Morfeusz 2: no matching forms found."
     except Exception as exc:
         return {}, f"Morfeusz 2 unavailable: {exc}"
@@ -91,9 +93,10 @@ def lookup(word: str, pos: str) -> list[Result]:
     reflexive = pos == "verb" and word.casefold().endswith(" się")
     lemma = word[:-4] if reflexive else word
     entries, url = fetch_entries(lemma)
+    kaikki_pos = "adj" if pos == "adjective" else pos
     results = []
     for entry in entries:
-        if entry.get("lang_code") != "pl" or entry.get("pos") != pos or entry.get("word", "").casefold() != lemma.casefold():
+        if entry.get("lang_code") != "pl" or entry.get("pos") != kaikki_pos or entry.get("word", "").casefold() != lemma.casefold():
             continue
         forms = entry.get("forms", [])
         senses = entry.get("senses", [])
@@ -120,6 +123,16 @@ def lookup(word: str, pos: str) -> list[Result]:
                 "ja": _select(forms, {tense, "singular", "first-person"}),
                 "ty": _select(forms, {tense, "singular", "second-person"}),
             }
+        elif pos == "adjective":
+            result.forms = {
+                "positive": word,
+                "nominative_plural_masculine_personal": (
+                    _select(forms, {"nominative", "plural", "virile"})
+                    or _select(forms, {"plural", "virile"}, {"genitive", "dative", "accusative", "instrumental", "locative", "vocative"})
+                ),
+                "comparative": _select(forms, {"comparative"}),
+                "superlative": _select(forms, {"superlative"}),
+            }
         else:
             noun_tags = {tag for sense in senses for tag in sense.get("tags", [])}
             result.gender = next((g for g in ("masculine", "feminine", "neuter") if g in noun_tags), "")
@@ -129,7 +142,10 @@ def lookup(word: str, pos: str) -> list[Result]:
                 "genitive_singular": _select(forms, {"genitive", "singular"}),
                 "genitive_plural": _select(forms, {"genitive", "plural"}),
             }
-        generated, result.note = _morfeusz_forms(lemma, pos)
+        if pos == "adjective":
+            generated, result.note = {}, "Adjective forms from Kaikki."
+        else:
+            generated, result.note = _morfeusz_forms(lemma, pos)
         for key, value in generated.items():
             if value:
                 result.forms[key] = value
